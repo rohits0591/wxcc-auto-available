@@ -1,5 +1,5 @@
 /**
- * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.2)
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.3)
  * -----------------------------------------------------------------------------
  * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
  *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
@@ -104,6 +104,7 @@ class AutoAvailableWidget extends HTMLElement {
   }
 
   async connectedCallback() {
+    AutoAvailableWidget.live = this;
     try {
       // SDK 3.x requires widgetName/widgetProvider, otherwise init throws
       await Desktop.config.init({ widgetName: "auto-available-widget", widgetProvider: "Simcomm" });
@@ -234,17 +235,21 @@ class AutoAvailableWidget extends HTMLElement {
     const sessionId = Desktop.agentStateInfo.latestData?.agentSessionId || "nosession";
     const flag = `wxcc-auto-available:${sessionId}`;
     try { if (sessionStorage.getItem(flag)) return; } catch (_) {}
+    // One timer per login session, shared by all widget instances. The Desktop
+    // re-renders the layout right after station login, which destroys the first
+    // instance; the timer then runs on whichever instance is currently live.
     window.__wxccAutoAvailable = window.__wxccAutoAvailable || {};
-    if (window.__wxccAutoAvailable[flag]) return;
+    if (window.__wxccAutoAvailable[flag]) { logger.info("auto-available already scheduled for this session"); return; }
     window.__wxccAutoAvailable[flag] = true;
+    logger.info(`auto-available scheduled in ${cfg.loginDelayMs} ms`);
 
     setTimeout(() => {
-      if (this.disposed) { window.__wxccAutoAvailable[flag] = false; return; }
-      this.enqueue(async () => {
+      const inst = AutoAvailableWidget.live && !AutoAvailableWidget.live.disposed ? AutoAvailableWidget.live : this;
+      inst.enqueue(async () => {
         const latest = Desktop.agentStateInfo.latestData || {};
-        const anyAvailable = Object.values(this.channelState).some(isAvailable) || isAvailable(latest.subStatus);
+        const anyAvailable = Object.values(inst.channelState).some(isAvailable);
         if (anyAvailable) logger.info("already Available on a channel, skipping auto-available");
-        else await this.makeLoginChannelAvailable(this.cfg);
+        else await inst.makeLoginChannelAvailable(inst.cfg);
         try { sessionStorage.setItem(flag, "1"); } catch (_) {}
       });
     }, cfg.loginDelayMs);
