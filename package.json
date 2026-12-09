@@ -1,0 +1,22 @@
+{
+  "name": "wxcc-auto-available-widget",
+  "version": "1.1.0",
+  "description": "WxCC headless widget: auto-Available on login + exclusive (single active) channel mode",
+  "private": true,
+  "scripts": {
+    "build": "webpack",
+    "start": "node server.cjs",
+    "merge-layout": "node tools/merge-layout.cjs"
+  },
+  "dependencies": {
+    "@wxcc-desktop/sdk": "^3.0.1"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.24.0",
+    "@babel/preset-env": "^7.24.0",
+    "babel-loader": "^9.1.3",
+    "express": "^4.19.2",
+    "webpack": "^5.91.0",
+    "webpack-cli": "^5.1.4"
+  }
+}

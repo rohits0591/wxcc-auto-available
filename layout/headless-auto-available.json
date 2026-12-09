@@ -1,0 +1,27 @@
+{
+  "id": "dw-headless",
+  "widgets": {
+    "autoAvailable": {
+      "comp": "auto-available-widget",
+      "script": "https://YOUR-HOST/wxcc/auto-available-widget.js",
+      "properties": {
+        "agentId": "$STORE.agent.agentId",
+        "channelsStatesMap": "$STORE.agent.channelsStatesMap",
+        "channels": "$STORE.agent.channels",
+        "autoAvailableOnLogin": true,
+        "loginPriority": ["telephony", "chat", "email", "social", "customMessaging"],
+        "exclusiveChannelMode": true,
+        "managedChannels": ["telephony", "chat", "email", "social", "customMessaging"],
+        "linkedChannelGroups": [["chat", "customMessaging"]],
+        "linkIdleState": true,
+        "idleAuxCodeId": "",
+        "loginDelayMs": 5000,
+        "useInternalApiForCustomMessaging": true
+      }
+    }
+  },
+  "layout": {
+    "areas": [["autoAvailable"]],
+    "size": { "cols": [1], "rows": [1] }
+  }
+}

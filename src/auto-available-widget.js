@@ -1,0 +1,339 @@
+/**
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.1)
+ * -----------------------------------------------------------------------------
+ * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
+ *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
+ *    $STORE.agent.channels counts, or the relogin snapshot) and makes the
+ *    highest-priority assigned channel Available. Default priority:
+ *        telephony (voice) > chat > email > social > customMessaging
+ *    - Agent with only chat      -> chat (+ customMessaging if assigned, see 3)
+ *    - Agent with voice + others -> voice
+ *    Runs once per login session; a browser reload does not override an agent
+ *    who deliberately went Idle.
+ *
+ * 2. EXCLUSIVE CHANNEL MODE
+ *    When a channel becomes Available, every channel outside its group that is
+ *    Available is set to Idle. Only one channel (group) is active at a time.
+ *
+ * 3. LINKED CHANNELS (default: chat + customMessaging)
+ *    Channels in one group move together: enabling chat also makes custom
+ *    messaging Available (and vice versa); with linkIdleState=true, turning chat
+ *    Idle also turns custom messaging Idle.
+ *
+ * CUSTOM MESSAGING NOTE
+ *    The public SDK method stateChangeV2 (@wxcc-desktop/sdk 3.0.1) validates
+ *    channelType against telephony|chat|email|social only. For customMessaging
+ *    the widget calls the Desktop's internal AQM service (the same call the
+ *    Desktop's own channel toggle makes). This is undocumented: test in UAT and
+ *    re-test after Desktop/SDK upgrades. Disable with useInternalApiForCustomMessaging=false.
+ */
+import { Desktop } from "@wxcc-desktop/sdk";
+
+const logger = Desktop.logger.createLogger("auto-available-widget");
+const SDK_CHANNELS = ["telephony", "chat", "email", "social"];   // accepted by public stateChangeV2
+const ALL_CHANNELS = [...SDK_CHANNELS, "customMessaging"];
+
+const DEFAULTS = {
+  autoAvailableOnLogin: true,
+  loginPriority: ["telephony", "chat", "email", "social", "customMessaging"],
+  exclusiveChannelMode: true,
+  managedChannels: ALL_CHANNELS,
+  linkedChannelGroups: [["chat", "customMessaging"]],
+  linkIdleState: true,
+  idleAuxCodeId: "",
+  loginDelayMs: 5000,
+  useInternalApiForCustomMessaging: true
+};
+
+const norm = (c) => {
+  const s = String(c || "").trim();
+  const l = s.toLowerCase();
+  if (l === "voice" || l === "telephony") return "telephony";
+  if (l === "custommessaging" || l === "custom_messaging") return "customMessaging";
+  return l;
+};
+const isAvailable = (s) => String(s || "").toLowerCase() === "available";
+const toList = (v) =>
+  (Array.isArray(v) ? v : String(v || "").split(",")).map(norm).filter(Boolean);
+const toBool = (v, d) =>
+  v === undefined || v === null || v === "" ? d : v === true || String(v).toLowerCase() === "true";
+const parseMaybeJson = (v) => {
+  if (typeof v !== "string") return v;
+  try { return JSON.parse(v); } catch (_) { return v; }
+};
+
+class AutoAvailableWidget extends HTMLElement {
+  constructor() {
+    super();
+    this.channelState = {};        // { telephony: "Available" | "Idle" | ... }
+    this.assigned = new Set();     // channels assigned to this agent
+    this.queue = Promise.resolve();
+    this.channelModeSupported = true;
+    this._channelsStatesMap = null;
+    this._channels = null;
+  }
+
+  /* ---- reactive layout bindings: $STORE.agent.channelsStatesMap / channels ---- */
+  set channelsStatesMap(v) {
+    this._channelsStatesMap = parseMaybeJson(v);
+    this.seedFromStatesMap(this._channelsStatesMap, false);
+  }
+  get channelsStatesMap() { return this._channelsStatesMap; }
+  set channels(v) {
+    this._channels = parseMaybeJson(v);
+    this.seedFromCounts(this._channels);
+  }
+  get channels() { return this._channels; }
+
+  get cfg() {
+    const p = (k) => (this[k] !== undefined ? this[k] : this.getAttribute(k));
+    const managed = toList(p("managedChannels") || DEFAULTS.managedChannels).filter((c) => ALL_CHANNELS.includes(c));
+    let groups = parseMaybeJson(p("linkedChannelGroups"));
+    if (!Array.isArray(groups)) groups = DEFAULTS.linkedChannelGroups;
+    return {
+      autoAvailableOnLogin: toBool(p("autoAvailableOnLogin"), DEFAULTS.autoAvailableOnLogin),
+      loginPriority: toList(p("loginPriority") || DEFAULTS.loginPriority),
+      exclusiveChannelMode: toBool(p("exclusiveChannelMode"), DEFAULTS.exclusiveChannelMode),
+      managedChannels: managed.length ? managed : DEFAULTS.managedChannels,
+      linkedChannelGroups: groups.map(toList).filter((g) => g.length > 1),
+      linkIdleState: toBool(p("linkIdleState"), DEFAULTS.linkIdleState),
+      idleAuxCodeId: p("idleAuxCodeId") || DEFAULTS.idleAuxCodeId,
+      loginDelayMs: Number(p("loginDelayMs")) || DEFAULTS.loginDelayMs,
+      useInternalApiForCustomMessaging: toBool(p("useInternalApiForCustomMessaging"), DEFAULTS.useInternalApiForCustomMessaging)
+    };
+  }
+
+  async connectedCallback() {
+    try {
+      await Desktop.config.init();
+      logger.info("init ok, config=" + JSON.stringify(this.cfg));
+      this.registerListeners();
+      this.scheduleLoginAvailable();
+    } catch (e) {
+      logger.error("init failed: " + (e?.message || e));
+    }
+  }
+
+  disconnectedCallback() {
+    Desktop.agentStateInfo.removeAllEventListeners();
+  }
+
+  /* ------------------------- channel discovery ------------------------- */
+  seedFromStatesMap(map, overwriteState) {
+    if (!map || typeof map !== "object") return;
+    Object.entries(map).forEach(([ch, v]) => {
+      const c = norm(ch);
+      this.assigned.add(c);
+      if (overwriteState || this.channelState[c] === undefined) this.channelState[c] = v?.agentState;
+    });
+  }
+  seedFromCounts(counts) {
+    if (!counts || typeof counts !== "object") return;
+    const m = { voiceCount: "telephony", telephonyCount: "telephony", chatCount: "chat", emailCount: "email",
+                socialCount: "social", customMessagingCount: "customMessaging" };
+    Object.entries(counts).forEach(([k, n]) => { if (m[k] && Number(n) > 0) this.assigned.add(m[k]); });
+  }
+  seedFromChannelsMap(map) {
+    if (!map || typeof map !== "object") return;
+    Object.entries(map).forEach(([ch, ids]) => { if (!Array.isArray(ids) || ids.length) this.assigned.add(norm(ch)); });
+  }
+  assignedChannels() {
+    // re-read live bindings each time (layout may have updated them)
+    this.seedFromStatesMap(this._channelsStatesMap, false);
+    this.seedFromCounts(this._channels);
+    return [...this.assigned];
+  }
+
+  groupOf(ch) {
+    const g = this.cfg.linkedChannelGroups.find((grp) => grp.includes(ch));
+    return g ? g : [ch];
+  }
+
+  /* ------------------------------ listeners ------------------------------ */
+  registerListeners() {
+    Desktop.agentStateInfo.addEventListener("eAgentChannelStateChanged", (msg) => {
+      const d = msg?.data || {};
+      const ch = norm(d.channelType);
+      const st = d.agentChannelStateDetail?.agentState;
+      if (!ch) return;
+      const prev = this.channelState[ch];
+      this.channelState[ch] = st;
+      this.assigned.add(ch);
+      if (prev === st) return;
+      logger.info(`channel ${ch}: ${prev} -> ${st} (by ${d.changedByName || d.changedBy || "agent"})`);
+      if (isAvailable(st)) this.onChannelAvailable(ch);
+      else if (isAvailable(prev)) this.onChannelIdle(ch);
+    });
+
+    const seed = (msg) => {
+      const data = msg?.data || {};
+      this.seedFromChannelsMap(data.channelsMap);
+      this.seedFromStatesMap(data.agentChannelStateDetailMap, true);
+      logger.info("relogin snapshot: assigned=" + this.assignedChannels().join(",") + " states=" + JSON.stringify(this.channelState));
+      const avail = Object.keys(this.channelState).filter((c) => isAvailable(this.channelState[c]));
+      if (avail.length > 1) {
+        const keep = this.cfg.loginPriority.find((c) => avail.includes(c)) || avail[0];
+        this.onChannelAvailable(keep);
+      }
+    };
+    Desktop.agentStateInfo.addEventListener("eAgentChannelReloginSuccess", seed);
+    Desktop.agentStateInfo.addEventListener("eAgentReloginSuccess", seed);
+  }
+
+  /* ------------------------- 1. auto-available ------------------------- */
+  scheduleLoginAvailable() {
+    const cfg = this.cfg;
+    if (!cfg.autoAvailableOnLogin) return;
+    const sessionId = Desktop.agentStateInfo.latestData?.agentSessionId || "nosession";
+    const flag = `wxcc-auto-available:${sessionId}`;
+    try { if (sessionStorage.getItem(flag)) return; } catch (_) {}
+
+    setTimeout(() => {
+      this.enqueue(async () => {
+        const latest = Desktop.agentStateInfo.latestData || {};
+        const anyAvailable = Object.values(this.channelState).some(isAvailable) || isAvailable(latest.subStatus);
+        if (anyAvailable) logger.info("already Available on a channel, skipping auto-available");
+        else await this.makeLoginChannelAvailable(this.cfg);
+        try { sessionStorage.setItem(flag, "1"); } catch (_) {}
+      });
+    }, cfg.loginDelayMs);
+  }
+
+  async makeLoginChannelAvailable(cfg) {
+    const assigned = this.assignedChannels();
+    let candidates = cfg.loginPriority.filter((c) => assigned.includes(c));
+    if (!candidates.length) {
+      logger.warn("could not detect assigned channels; trying login priority order");
+      candidates = cfg.loginPriority;
+    }
+    logger.info("assigned=" + (assigned.join(",") || "unknown") + " candidates=" + candidates.join(","));
+
+    if (!cfg.exclusiveChannelMode) {
+      // non-exclusive: everything assigned goes Available
+      const ok = await this.changeState(candidates, "Available", "0", "Auto-available on login");
+      if (!ok) await this.wholeAgentFallback();
+      return;
+    }
+
+    for (const ch of candidates) {
+      const group = this.groupOf(ch).filter((c) => c === ch || assigned.includes(c));
+      const ok = await this.changeState(group, "Available", "0", "Auto-available on login");
+      if (ok) { logger.info("login: Available on " + group.join(",")); return; }
+      logger.warn(`login: ${ch} rejected, trying next channel`);
+    }
+    await this.wholeAgentFallback();
+  }
+
+  async wholeAgentFallback() {
+    try {
+      this.channelModeSupported = false;
+      await Desktop.agentStateInfo.stateChange({ state: "Available", auxCodeIdArray: "0" });
+      logger.warn("login: channel-level change failed, used whole-agent Available. Exclusive mode disabled.");
+    } catch (e) {
+      logger.error("login: whole-agent Available also failed: " + (e?.message || e));
+    }
+  }
+
+  /* --------------------- 2 + 3. exclusive & linked --------------------- */
+  onChannelAvailable(ch) {
+    const cfg = this.cfg;
+    if (!this.channelModeSupported || !cfg.managedChannels.includes(ch)) return;
+    this.enqueue(async () => {
+      if (!isAvailable(this.channelState[ch])) return;   // superseded by a later change
+      const assigned = this.assignedChannels();
+      const group = this.groupOf(ch);
+
+      // linked: bring the rest of the group up
+      const bringUp = group.filter((c) => c !== ch && assigned.includes(c) && !isAvailable(this.channelState[c]));
+      // exclusive: take everything outside the group down
+      const takeDown = cfg.exclusiveChannelMode
+        ? cfg.managedChannels.filter((c) => !group.includes(c) && isAvailable(this.channelState[c]))
+        : [];
+
+      if (takeDown.length) {
+        const aux = this.resolveIdleCode(cfg);
+        if (!aux) logger.error("no idle code found, cannot switch channels off");
+        else if (await this.changeState(takeDown, "Idle", aux, `Exclusive channel mode: ${ch} active`))
+          logger.info(`exclusive: ${ch} active -> Idle ${takeDown.join(",")}`);
+      }
+      if (bringUp.length && await this.changeState(bringUp, "Available", "0", `Linked with ${ch}`))
+        logger.info(`linked: ${ch} Available -> Available ${bringUp.join(",")}`);
+    });
+  }
+
+  onChannelIdle(ch) {
+    const cfg = this.cfg;
+    if (!this.channelModeSupported || !cfg.linkIdleState) return;
+    this.enqueue(async () => {
+      if (isAvailable(this.channelState[ch])) return;
+      const down = this.groupOf(ch).filter((c) => c !== ch && isAvailable(this.channelState[c]));
+      if (!down.length) return;
+      const aux = this.channelStateAux(ch) || this.resolveIdleCode(cfg);
+      if (aux && await this.changeState(down, "Idle", aux, `Linked with ${ch}`))
+        logger.info(`linked: ${ch} Idle -> Idle ${down.join(",")}`);
+    });
+  }
+
+  channelStateAux(ch) {
+    const v = this._channelsStatesMap?.[ch];
+    return v?.auxCodeId && v.auxCodeId !== "0" ? v.auxCodeId : null;
+  }
+
+  /* --------------------------- state calls --------------------------- */
+  async changeState(channels, state, auxCodeId, reason) {
+    const pub = channels.filter((c) => SDK_CHANNELS.includes(c));
+    const internal = channels.filter((c) => !SDK_CHANNELS.includes(c));
+    let ok = true;
+
+    if (pub.length) {
+      try {
+        await Desktop.agentStateInfo.stateChangeV2({ channelType: pub, state, auxCodeId, reason });
+        pub.forEach((c) => (this.channelState[c] = state));
+      } catch (e) {
+        ok = false;
+        logger.error(`stateChangeV2 ${state} ${pub.join(",")} failed: ${e?.message || e}`);
+      }
+    }
+    if (internal.length) {
+      const done = await this.internalStateChange(internal, state, auxCodeId, reason);
+      if (done) internal.forEach((c) => (this.channelState[c] = state));
+      else if (!pub.length) ok = false;   // only fail the call if nothing else changed
+    }
+    return ok;
+  }
+
+  async internalStateChange(channels, state, auxCodeId, reason) {
+    if (!this.cfg.useInternalApiForCustomMessaging) {
+      logger.warn(`skipping ${channels.join(",")}: useInternalApiForCustomMessaging=false`);
+      return false;
+    }
+    const svc = Desktop.agentStateInfo?.SERVICE?.aqm?.agent;
+    if (!svc?.stateChangeV2) {
+      logger.warn(`internal state API not available in this Desktop/SDK build; cannot change ${channels.join(",")}`);
+      return false;
+    }
+    try {
+      await svc.stateChangeV2({ data: { channelType: channels, state, auxCodeId, reason } });
+      return true;
+    } catch (e) {
+      logger.error(`internal stateChangeV2 ${state} ${channels.join(",")} failed: ${e?.message || e}`);
+      return false;
+    }
+  }
+
+  resolveIdleCode(cfg) {
+    if (cfg.idleAuxCodeId) return cfg.idleAuxCodeId;
+    const codes = Desktop.agentStateInfo.latestData?.idleCodes || [];
+    const def = codes.find((c) => c.isDefault && !c.isSystem) || codes.find((c) => !c.isSystem);
+    return def?.id;
+  }
+
+  enqueue(fn) {
+    this.queue = this.queue.then(fn).catch((e) => logger.error("queue: " + (e?.message || e)));
+    return this.queue;
+  }
+}
+
+if (!customElements.get("auto-available-widget")) {
+  customElements.define("auto-available-widget", AutoAvailableWidget);
+}
