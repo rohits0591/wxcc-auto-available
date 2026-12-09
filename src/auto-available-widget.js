@@ -1,5 +1,5 @@
 /**
- * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.1)
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.2)
  * -----------------------------------------------------------------------------
  * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
  *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
@@ -105,17 +105,45 @@ class AutoAvailableWidget extends HTMLElement {
 
   async connectedCallback() {
     try {
-      await Desktop.config.init();
+      // SDK 3.x requires widgetName/widgetProvider, otherwise init throws
+      await Desktop.config.init({ widgetName: "auto-available-widget", widgetProvider: "Simcomm" });
       logger.info("init ok, config=" + JSON.stringify(this.cfg));
       this.registerListeners();
-      this.scheduleLoginAvailable();
+      this.waitForStationLogin().then(() => this.scheduleLoginAvailable());
     } catch (e) {
       logger.error("init failed: " + (e?.message || e));
     }
   }
 
   disconnectedCallback() {
-    Desktop.agentStateInfo.removeAllEventListeners();
+    this.disposed = true;
+    (this._subs || []).forEach(([ev, fn]) => {
+      try { Desktop.agentStateInfo.removeEventListener(ev, fn); } catch (_) {}
+    });
+    this._subs = [];
+    clearTimeout(this._burstTimer);
+  }
+
+  on(ev, fn) {
+    (this._subs = this._subs || []).push([ev, fn]);
+    Desktop.agentStateInfo.addEventListener(ev, fn);
+  }
+
+  /* Widget can load before the station-login modal is completed. Wait until the
+     agent session exists so the auto-available call is not wasted. */
+  waitForStationLogin(timeoutMs = 30 * 60 * 1000) {
+    const start = Date.now();
+    return new Promise((resolve) => {
+      const check = () => {
+        if (this.disposed) return;
+        const d = Desktop.agentStateInfo.latestData || {};
+        const loggedIn = !!d.agentSessionId && String(d.status || "LoggedIn") !== "LoggedOut";
+        if (loggedIn || this.loginSeen) { logger.info("station login detected, session=" + d.agentSessionId); return resolve(); }
+        if (Date.now() - start > timeoutMs) { logger.warn("station login not detected, giving up auto-available"); return; }
+        setTimeout(check, 1000);
+      };
+      check();
+    });
   }
 
   /* ------------------------- channel discovery ------------------------- */
@@ -151,17 +179,18 @@ class AutoAvailableWidget extends HTMLElement {
 
   /* ------------------------------ listeners ------------------------------ */
   registerListeners() {
-    Desktop.agentStateInfo.addEventListener("eAgentChannelStateChanged", (msg) => {
+    this.on("eAgentChannelStateChanged", (msg) => {
       const d = msg?.data || {};
       const ch = norm(d.channelType);
       const st = d.agentChannelStateDetail?.agentState;
       if (!ch) return;
+      if (d.isAgentLogin) this.loginSeen = true;
       const prev = this.channelState[ch];
       this.channelState[ch] = st;
       this.assigned.add(ch);
       if (prev === st) return;
       logger.info(`channel ${ch}: ${prev} -> ${st} (by ${d.changedByName || d.changedBy || "agent"})`);
-      if (isAvailable(st)) this.onChannelAvailable(ch);
+      if (isAvailable(st)) this.queueAvailableBurst(ch);
       else if (isAvailable(prev)) this.onChannelIdle(ch);
     });
 
@@ -176,8 +205,26 @@ class AutoAvailableWidget extends HTMLElement {
         this.onChannelAvailable(keep);
       }
     };
-    Desktop.agentStateInfo.addEventListener("eAgentChannelReloginSuccess", seed);
-    Desktop.agentStateInfo.addEventListener("eAgentReloginSuccess", seed);
+    this.on("eAgentChannelReloginSuccess", seed);
+    this.on("eAgentReloginSuccess", seed);
+  }
+
+  /* One "Apply" in the Desktop selector can turn on several channels in a single
+     request; the server then sends one event per channel within a few ms.
+     Collect them and keep only the highest-priority channel (voice first). */
+  queueAvailableBurst(ch) {
+    (this._burst = this._burst || new Set()).add(ch);
+    clearTimeout(this._burstTimer);
+    this._burstTimer = setTimeout(() => {
+      const burst = [...this._burst].filter((c) => isAvailable(this.channelState[c]));
+      this._burst = new Set();
+      if (!burst.length) return;
+      const pr = this.cfg.loginPriority;
+      const rank = (c) => (pr.indexOf(c) === -1 ? 99 : pr.indexOf(c));
+      const winner = burst.sort((a, b) => rank(a) - rank(b))[0];
+      if (burst.length > 1) logger.info(`burst Available ${burst.join(",")} -> keeping ${winner}`);
+      this.onChannelAvailable(winner);
+    }, 600);
   }
 
   /* ------------------------- 1. auto-available ------------------------- */
@@ -187,8 +234,12 @@ class AutoAvailableWidget extends HTMLElement {
     const sessionId = Desktop.agentStateInfo.latestData?.agentSessionId || "nosession";
     const flag = `wxcc-auto-available:${sessionId}`;
     try { if (sessionStorage.getItem(flag)) return; } catch (_) {}
+    window.__wxccAutoAvailable = window.__wxccAutoAvailable || {};
+    if (window.__wxccAutoAvailable[flag]) return;
+    window.__wxccAutoAvailable[flag] = true;
 
     setTimeout(() => {
+      if (this.disposed) { window.__wxccAutoAvailable[flag] = false; return; }
       this.enqueue(async () => {
         const latest = Desktop.agentStateInfo.latestData || {};
         const anyAvailable = Object.values(this.channelState).some(isAvailable) || isAvailable(latest.subStatus);
