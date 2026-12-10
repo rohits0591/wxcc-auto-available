@@ -1,5 +1,5 @@
 /**
- * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.4)
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.5)
  * -----------------------------------------------------------------------------
  * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
  *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
@@ -303,7 +303,10 @@ class AutoAvailableWidget extends HTMLElement {
       const group = this.groupOf(ch);
 
       // linked: bring the rest of the group up
-      const bringUp = group.filter((c) => c !== ch && assigned.includes(c) && !isAvailable(this.channelState[c]));
+      // only bring up channels that are really Idle (or unknown); never override
+      // platform-driven states such as Engaged / EngagedOther / Reserved / WrapUp
+      const bringUp = group.filter((c) => c !== ch && assigned.includes(c) &&
+        (this.channelState[c] === undefined || isIdle(this.channelState[c])));
       // exclusive: take everything outside the group down
       const takeDown = cfg.exclusiveChannelMode
         ? cfg.managedChannels.filter((c) => !group.includes(c) && isAvailable(this.channelState[c]))
@@ -325,7 +328,8 @@ class AutoAvailableWidget extends HTMLElement {
     if (!this.channelModeSupported || !cfg.linkIdleState) return;
     this.enqueue(async () => {
       if (!isIdle(this.channelState[ch])) return;   // came back / now engaged
-      const down = this.groupOf(ch).filter((c) => c !== ch && isAvailable(this.channelState[c]));
+      // any non-idle linked channel (Available, EngagedOther, Engaged -> pending idle)
+      const down = this.groupOf(ch).filter((c) => c !== ch && this.channelState[c] !== undefined && !isIdle(this.channelState[c]));
       if (!down.length) return;
       const aux = this.channelStateAux(ch) || this.resolveIdleCode(cfg);
       if (aux && await this.changeState(down, "Idle", aux, `Linked with ${ch}`))
