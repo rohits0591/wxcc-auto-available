@@ -1,5 +1,5 @@
 /**
- * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.3)
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.4)
  * -----------------------------------------------------------------------------
  * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
  *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
@@ -53,6 +53,9 @@ const norm = (c) => {
   return l;
 };
 const isAvailable = (s) => String(s || "").toLowerCase() === "available";
+// Only a real "Idle" means the channel was switched off. "Engaged" (handling a
+// contact), wrap-up etc. are NOT idle and must not cascade to linked channels.
+const isIdle = (s) => String(s || "").toLowerCase() === "idle";
 const toList = (v) =>
   (Array.isArray(v) ? v : String(v || "").split(",")).map(norm).filter(Boolean);
 const toBool = (v, d) =>
@@ -192,7 +195,7 @@ class AutoAvailableWidget extends HTMLElement {
       if (prev === st) return;
       logger.info(`channel ${ch}: ${prev} -> ${st} (by ${d.changedByName || d.changedBy || "agent"})`);
       if (isAvailable(st)) this.queueAvailableBurst(ch);
-      else if (isAvailable(prev)) this.onChannelIdle(ch);
+      else if (isIdle(st) && prev !== undefined && !isIdle(prev)) this.onChannelIdle(ch);
     });
 
     const seed = (msg) => {
@@ -321,7 +324,7 @@ class AutoAvailableWidget extends HTMLElement {
     const cfg = this.cfg;
     if (!this.channelModeSupported || !cfg.linkIdleState) return;
     this.enqueue(async () => {
-      if (isAvailable(this.channelState[ch])) return;
+      if (!isIdle(this.channelState[ch])) return;   // came back / now engaged
       const down = this.groupOf(ch).filter((c) => c !== ch && isAvailable(this.channelState[c]));
       if (!down.length) return;
       const aux = this.channelStateAux(ch) || this.resolveIdleCode(cfg);
