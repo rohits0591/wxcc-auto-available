@@ -1,6 +1,6 @@
 {
   "name": "wxcc-auto-available-widget",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "WxCC headless widget: auto-Available on login + exclusive (single active) channel mode",
   "private": true,
   "scripts": {

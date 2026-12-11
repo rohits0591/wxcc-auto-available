@@ -1,5 +1,5 @@
 /**
- * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.5)
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.6)
  * -----------------------------------------------------------------------------
  * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
  *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
@@ -42,7 +42,8 @@ const DEFAULTS = {
   linkIdleState: true,
   idleAuxCodeId: "",
   loginDelayMs: 5000,
-  useInternalApiForCustomMessaging: true
+  useInternalApiForCustomMessaging: true,
+  freshLoginWindowMs: 120000       // without a session id, only auto-available within 2 min of login
 };
 
 const norm = (c) => {
@@ -102,7 +103,8 @@ class AutoAvailableWidget extends HTMLElement {
       linkIdleState: toBool(p("linkIdleState"), DEFAULTS.linkIdleState),
       idleAuxCodeId: p("idleAuxCodeId") || DEFAULTS.idleAuxCodeId,
       loginDelayMs: Number(p("loginDelayMs")) || DEFAULTS.loginDelayMs,
-      useInternalApiForCustomMessaging: toBool(p("useInternalApiForCustomMessaging"), DEFAULTS.useInternalApiForCustomMessaging)
+      useInternalApiForCustomMessaging: toBool(p("useInternalApiForCustomMessaging"), DEFAULTS.useInternalApiForCustomMessaging),
+      freshLoginWindowMs: Number(p("freshLoginWindowMs")) || DEFAULTS.freshLoginWindowMs
     };
   }
 
@@ -140,14 +142,34 @@ class AutoAvailableWidget extends HTMLElement {
     return new Promise((resolve) => {
       const check = () => {
         if (this.disposed) return;
-        const d = Desktop.agentStateInfo.latestData || {};
-        const loggedIn = !!d.agentSessionId && String(d.status || "LoggedIn") !== "LoggedOut";
-        if (loggedIn || this.loginSeen) { logger.info("station login detected, session=" + d.agentSessionId); return resolve(); }
+        const info = this.loginInfo();
+        if (info.loggedIn) { logger.info(`station login detected (${info.reason}), key=${info.key}`); return resolve(); }
         if (Date.now() - start > timeoutMs) { logger.warn("station login not detected, giving up auto-available"); return; }
         setTimeout(check, 1000);
       };
       check();
     });
+  }
+
+  /* Login detection must not depend on load order. When the team layout is not
+     in the browser cache (first login after a layout upload, new browser,
+     cleared cache) the Desktop shows its default layout until station login
+     completes and only then loads this widget, so the StationLogin event and
+     agentSessionId are never seen. The $STORE channel map, the relogin status
+     and the per-channel timestamps are available in both cases. */
+  loginInfo() {
+    const d = Desktop.agentStateInfo.latestData || {};
+    const map = this._channelsStatesMap && typeof this._channelsStatesMap === "object" ? this._channelsStatesMap : null;
+    const entries = map ? Object.values(map).filter(Boolean) : [];
+    const ts = entries.map((v) => Number(v.stateChangeTimestamp) || 0).concat(this._loginTs || 0);
+    const newestTs = Math.max(0, ...ts);
+    let reason = "";
+    if (d.agentSessionId) reason = "session";
+    else if (this.loginSeen) reason = "login-event";
+    else if (entries.length) reason = "store-channel-map";
+    else if (String(d.status || "") === "LoggedIn") reason = "relogin-status";
+    const key = d.agentSessionId || (newestTs ? `login-${newestTs}` : "");
+    return { loggedIn: !!reason, reason, key, newestTs };
   }
 
   /* ------------------------- channel discovery ------------------------- */
@@ -188,7 +210,10 @@ class AutoAvailableWidget extends HTMLElement {
       const ch = norm(d.channelType);
       const st = d.agentChannelStateDetail?.agentState;
       if (!ch) return;
-      if (d.isAgentLogin) this.loginSeen = true;
+      if (d.isAgentLogin) {
+        this.loginSeen = true;
+        this._loginTs = Math.max(this._loginTs || 0, Number(d.agentChannelStateDetail?.stateChangeTimestamp) || Date.now());
+      }
       const prev = this.channelState[ch];
       this.channelState[ch] = st;
       this.assigned.add(ch);
@@ -235,21 +260,27 @@ class AutoAvailableWidget extends HTMLElement {
   scheduleLoginAvailable() {
     const cfg = this.cfg;
     if (!cfg.autoAvailableOnLogin) return;
-    const sessionId = Desktop.agentStateInfo.latestData?.agentSessionId || "nosession";
-    const flag = `wxcc-auto-available:${sessionId}`;
-    try { if (sessionStorage.getItem(flag)) return; } catch (_) {}
-    // One timer per login session, shared by all widget instances. The Desktop
-    // re-renders the layout right after station login, which destroys the first
-    // instance; the timer then runs on whichever instance is currently live.
+    const info = this.loginInfo();
+    const flag = `wxcc-auto-available:${info.key || "unknown"}`;
+    try { if (sessionStorage.getItem(flag)) { logger.info("auto-available already done for this login"); return; } } catch (_) {}
+    // Without a session id, only act on a fresh login (idle state set recently).
+    // Protects an agent who went Idle on purpose and reloads the page later.
+    if (!Desktop.agentStateInfo.latestData?.agentSessionId && info.newestTs &&
+        Date.now() - info.newestTs > cfg.freshLoginWindowMs) {
+      logger.info(`last state change ${Math.round((Date.now() - info.newestTs) / 1000)}s ago, not a fresh login - skipping auto-available`);
+      return;
+    }
+    // One timer per login, shared by all widget instances (the Desktop may
+    // re-render the layout around station login and destroy an instance).
     window.__wxccAutoAvailable = window.__wxccAutoAvailable || {};
-    if (window.__wxccAutoAvailable[flag]) { logger.info("auto-available already scheduled for this session"); return; }
+    if (window.__wxccAutoAvailable[flag]) { logger.info("auto-available already scheduled for this login"); return; }
     window.__wxccAutoAvailable[flag] = true;
     logger.info(`auto-available scheduled in ${cfg.loginDelayMs} ms`);
 
     setTimeout(() => {
       const inst = AutoAvailableWidget.live && !AutoAvailableWidget.live.disposed ? AutoAvailableWidget.live : this;
       inst.enqueue(async () => {
-        const latest = Desktop.agentStateInfo.latestData || {};
+        inst.seedFromStatesMap(inst._channelsStatesMap, false);
         const anyAvailable = Object.values(inst.channelState).some(isAvailable);
         if (anyAvailable) logger.info("already Available on a channel, skipping auto-available");
         else await inst.makeLoginChannelAvailable(inst.cfg);
