@@ -1,5 +1,5 @@
 /**
- * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.6)
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.8)
  * -----------------------------------------------------------------------------
  * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
  *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
@@ -115,6 +115,7 @@ class AutoAvailableWidget extends HTMLElement {
       await Desktop.config.init({ widgetName: "auto-available-widget", widgetProvider: "Simcomm" });
       logger.info("init ok, config=" + JSON.stringify(this.cfg));
       this.registerListeners();
+      this._reconcileTimer = setInterval(() => this.reconcileLinked("periodic"), 10000);
       this.waitForStationLogin().then(() => this.scheduleLoginAvailable());
     } catch (e) {
       logger.error("init failed: " + (e?.message || e));
@@ -128,6 +129,53 @@ class AutoAvailableWidget extends HTMLElement {
     });
     this._subs = [];
     clearTimeout(this._burstTimer);
+    clearInterval(this._reconcileTimer);
+  }
+
+  /* Authoritative per-channel state: the Desktop's own $STORE map (bound in the
+     layout) wins over the widget's local view, which can be stale when a
+     request races with an incoming contact right after login. */
+  liveEntry(c) {
+    const m = this._channelsStatesMap;
+    return m && typeof m === "object" ? m[c] : undefined;
+  }
+  liveState(c) {
+    // newest wins: $STORE entry vs. the last channel event this widget received
+    const e = this.liveEntry(c);
+    const storeTs = e ? Number(e.stateChangeTimestamp) || 0 : -1;
+    const evtTs = (this._evtTs && this._evtTs[c]) || 0;
+    if (e && e.agentState && storeTs >= evtTs) return e.agentState;
+    return this.channelState[c] !== undefined ? this.channelState[c] : e && e.agentState;
+  }
+
+  /* Safety net for linked channels (chat + customMessaging): if one member is
+     Available and another has been Idle for a few seconds (not pending idle),
+     bring it back. Covers requests that were rejected or overtaken by a contact
+     arriving at the same moment. */
+  reconcileLinked(reason) {
+    if (this.disposed || !this.channelModeSupported) return;
+    const cfg = this.cfg;
+    const assigned = this.assignedChannels();
+    cfg.linkedChannelGroups.forEach((group) => {
+      const members = group.filter((c) => assigned.includes(c));
+      if (members.length < 2) return;
+      const anyAvailable = members.some((c) => isAvailable(this.liveState(c)));
+      if (!anyAvailable) return;
+      const lagging = members.filter((c) => {
+        const e = this.liveEntry(c) || {};
+        const ts = Number(e.stateChangeTimestamp) || 0;
+        // only channels parked on the login / channel-switch code; never RONA or
+        // a code the agent picked (Lunch, Meeting, ...)
+        const aux = e.auxCodeId;
+        const resyncable = !aux || aux === this.cfg.idleAuxCodeId || aux === this.defaultIdleCodeId();
+        return isIdle(this.liveState(c)) && resyncable && !e.pendingIdle && (!ts || Date.now() - ts > 4000);
+      });
+      if (!lagging.length) return;
+      this.enqueue(async () => {
+        if (await this.changeState(lagging, "Available", "0", "Linked channel resync"))
+          logger.info(`reconcile (${reason}): ${members.join("+")} linked -> Available ${lagging.join(",")}`);
+      });
+    });
   }
 
   on(ev, fn) {
@@ -168,7 +216,13 @@ class AutoAvailableWidget extends HTMLElement {
     else if (this.loginSeen) reason = "login-event";
     else if (entries.length) reason = "store-channel-map";
     else if (String(d.status || "") === "LoggedIn") reason = "relogin-status";
-    const key = d.agentSessionId || (newestTs ? `login-${newestTs}` : "");
+    // Login timestamp: from the login events if seen, else the idle-code change
+    // time in the store (all channels share it right after a station login).
+    const idleTs = entries.map((v) => Number(v.lastIdleCodeChangeTimestamp) || Number(v.stateChangeTimestamp) || 0);
+    const loginTs = this._loginTs || Math.max(0, ...idleTs);
+    // A team switch is a new station login that can keep the same session id,
+    // so the key always carries the login timestamp too.
+    const key = `${d.agentSessionId || "nosession"}-${loginTs || newestTs || 0}`;
     return { loggedIn: !!reason, reason, key, newestTs };
   }
 
@@ -210,17 +264,35 @@ class AutoAvailableWidget extends HTMLElement {
       const ch = norm(d.channelType);
       const st = d.agentChannelStateDetail?.agentState;
       if (!ch) return;
+      (this._evtTs = this._evtTs || {})[ch] = Number(d.agentChannelStateDetail?.stateChangeTimestamp) || Date.now();
       if (d.isAgentLogin) {
+        const ts = Number(d.agentChannelStateDetail?.stateChangeTimestamp) || Date.now();
+        const isNewLogin = !this._loginTs || ts - this._loginTs > 2000;
         this.loginSeen = true;
-        this._loginTs = Math.max(this._loginTs || 0, Number(d.agentChannelStateDetail?.stateChangeTimestamp) || Date.now());
+        if (isNewLogin) {
+          if (this._loginTs) {
+            logger.info("new station login detected (team switch / re-login), re-arming auto-available");
+            this.assigned = new Set();          // new team may have a different multimedia profile
+            this.channelState = {};             // forget the previous team's channel states
+          }
+          this._loginTs = ts;
+          clearTimeout(this._reloginTimer);
+          // wait for all per-channel login events and the $STORE update, then schedule
+          this._reloginTimer = setTimeout(() => { if (!this.disposed) this.scheduleLoginAvailable(); }, 1500);
+        }
       }
       const prev = this.channelState[ch];
       this.channelState[ch] = st;
       this.assigned.add(ch);
       if (prev === st) return;
       logger.info(`channel ${ch}: ${prev} -> ${st} (by ${d.changedByName || d.changedBy || "agent"})`);
-      if (isAvailable(st)) this.queueAvailableBurst(ch);
-      else if (isIdle(st) && prev !== undefined && !isIdle(prev)) this.onChannelIdle(ch);
+      if (isAvailable(st)) {
+        this.queueAvailableBurst(ch);
+        if (prev !== undefined && !isIdle(prev)) setTimeout(() => this.reconcileLinked(`${ch} back to Available`), 5000);
+      }
+      // cascade only a real switch-off (Available -> Idle). Engaged/EngagedOther/
+      // Reserved -> Idle is the platform settling after a contact, not the agent.
+      else if (isIdle(st) && isAvailable(prev)) this.onChannelIdle(ch);
     });
 
     const seed = (msg) => {
@@ -234,6 +306,20 @@ class AutoAvailableWidget extends HTMLElement {
         this.onChannelAvailable(keep);
       }
     };
+    this.on("updated", (msg) => {
+      const list = Array.isArray(msg) ? msg : [msg];
+      list.forEach((u) => {
+        if (!u || (u.name !== "teamId" && u.name !== "agentSessionId")) return;
+        if (u.oldValue && u.oldValue !== u.value) {
+          logger.info(`${u.name} changed (${u.oldValue} -> ${u.value}), re-arming auto-available`);
+          this.assigned = new Set();
+          this.channelState = {};
+          this._loginTs = 0;
+          clearTimeout(this._reloginTimer);
+          this._reloginTimer = setTimeout(() => { if (!this.disposed) this.scheduleLoginAvailable(); }, 2000);
+        }
+      });
+    });
     this.on("eAgentChannelReloginSuccess", seed);
     this.on("eAgentReloginSuccess", seed);
   }
@@ -337,10 +423,10 @@ class AutoAvailableWidget extends HTMLElement {
       // only bring up channels that are really Idle (or unknown); never override
       // platform-driven states such as Engaged / EngagedOther / Reserved / WrapUp
       const bringUp = group.filter((c) => c !== ch && assigned.includes(c) &&
-        (this.channelState[c] === undefined || isIdle(this.channelState[c])));
+        (this.liveState(c) === undefined || isIdle(this.liveState(c))));
       // exclusive: take everything outside the group down
       const takeDown = cfg.exclusiveChannelMode
-        ? cfg.managedChannels.filter((c) => !group.includes(c) && isAvailable(this.channelState[c]))
+        ? cfg.managedChannels.filter((c) => !group.includes(c) && isAvailable(this.liveState(c)))
         : [];
 
       if (takeDown.length) {
@@ -390,7 +476,9 @@ class AutoAvailableWidget extends HTMLElement {
     }
     if (internal.length) {
       const done = await this.internalStateChange(internal, state, auxCodeId, reason);
-      if (done) internal.forEach((c) => (this.channelState[c] = state));
+      // no optimistic update here: the request can be accepted yet overtaken by
+      // a contact arriving at the same time; the channel event sets the state
+      if (!done) logger.warn(`${channels.join(",")}: ${state} request for ${internal.join(",")} not confirmed`);
       else if (!pub.length) ok = false;   // only fail the call if nothing else changed
     }
     return ok;
@@ -413,6 +501,11 @@ class AutoAvailableWidget extends HTMLElement {
       logger.error(`internal stateChangeV2 ${state} ${channels.join(",")} failed: ${e?.message || e}`);
       return false;
     }
+  }
+
+  defaultIdleCodeId() {
+    const codes = Desktop.agentStateInfo.latestData?.idleCodes || [];
+    return (codes.find((c) => c.isDefault && !c.isSystem) || {}).id;
   }
 
   resolveIdleCode(cfg) {
