@@ -3,7 +3,7 @@
   "widgets": {
     "autoAvailable": {
       "comp": "auto-available-widget",
-      "script": "https://YOUR-HOST/wxcc/auto-available-widget.js?v=1.8",
+      "script": "https://YOUR-HOST/wxcc/auto-available-widget.js?v=1.9",
       "properties": {
         "agentId": "$STORE.agent.agentId",
         "channelsStatesMap": "$STORE.agent.channelsStatesMap",

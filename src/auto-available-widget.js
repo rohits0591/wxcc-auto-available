@@ -1,5 +1,5 @@
 /**
- * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.8)
+ * WxCC Headless Widget: Auto-Available on Login + Exclusive Channel Mode  (v1.9)
  * -----------------------------------------------------------------------------
  * 1. AUTO-AVAILABLE ON LOGIN (channel chosen per agent)
  *    Reads the channels assigned to the agent (from $STORE.agent.channelsStatesMap,
@@ -331,7 +331,9 @@ class AutoAvailableWidget extends HTMLElement {
     (this._burst = this._burst || new Set()).add(ch);
     clearTimeout(this._burstTimer);
     this._burstTimer = setTimeout(() => {
-      const burst = [...this._burst].filter((c) => isAvailable(this.channelState[c]));
+      // A channel that went Available and was immediately offered a contact is
+      // now Reserved/Engaged - it still counts. Only drop channels that went Idle.
+      const burst = [...this._burst].filter((c) => !isIdle(this.liveState(c)));
       this._burst = new Set();
       if (!burst.length) return;
       const pr = this.cfg.loginPriority;
@@ -339,7 +341,7 @@ class AutoAvailableWidget extends HTMLElement {
       const winner = burst.sort((a, b) => rank(a) - rank(b))[0];
       if (burst.length > 1) logger.info(`burst Available ${burst.join(",")} -> keeping ${winner}`);
       this.onChannelAvailable(winner);
-    }, 600);
+    }, 300);   // Apply-button bursts arrive within ~50 ms; keep the window short
   }
 
   /* ------------------------- 1. auto-available ------------------------- */
@@ -415,7 +417,7 @@ class AutoAvailableWidget extends HTMLElement {
     const cfg = this.cfg;
     if (!this.channelModeSupported || !cfg.managedChannels.includes(ch)) return;
     this.enqueue(async () => {
-      if (!isAvailable(this.channelState[ch])) return;   // superseded by a later change
+      if (isIdle(this.liveState(ch))) return;   // switched off again in the meantime
       const assigned = this.assignedChannels();
       const group = this.groupOf(ch);
 
